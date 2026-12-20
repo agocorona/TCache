@@ -1,3 +1,8 @@
+* 1.0.1.0 : Crash-safe persistence. No API changes except the new `serializedRefs` and the default `referencedKeys` for `Serializable` objects.
+  - Files are written aside (`<file>.tmp`), fsynced and renamed: a crash leaves the old or the new file complete, never a truncated one.
+  - `save` and `syncDBRef` write first the objects that other objects refer to (`referencedKeys`), so a crash never leaves a reference to an object that is not in permanent storage. Cycles are written one after the other.
+  - `serializedRefs`: the keys of the DBRefs in the serialized form of an object; it is the default `referencedKeys` with default persistence.
+  - Tests of the write order after a crash in `tests/`.
 * 1.0.0.1 : Upper bounds for all the dependencies (tested with GHC 9.6 and 9.10). No other changes.
 * 1.0.0 : Breaking changes (hence the major version):
   - The name of the files of the indexes of `Data.TCache.IndexQuery` has changed: from `index-<type><field>` to `index/<type>-<field>`.
