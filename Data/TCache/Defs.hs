@@ -1,10 +1,15 @@
-{-# LANGUAGE   FlexibleInstances, ScopedTypeVariables, DeriveDataTypeable #-}
+{-# LANGUAGE   FlexibleInstances, ScopedTypeVariables, DeriveDataTypeable, CPP, ForeignFunctionInterface #-}
 
 {- | some internal definitions. To use default persistence, import
 @Data.TCache.DefaultPersistence@ instead -}
 
 module Data.TCache.Defs  where
 import Data.Typeable
+#if !defined(mingw32_HOST_OS)
+import Foreign.C.Types(CInt(..))
+import GHC.IO.Handle.FD(handleToFd)
+import GHC.IO.FD(FD(..))
+#endif
 import Control.Concurrent.STM(TVar)
 
 import System.IO.Unsafe
@@ -13,7 +18,7 @@ import System.Directory
 import System.IO
 import System.IO.Error
 import Control.Exception as Exception
-import Data.List(elemIndices,isInfixOf)
+import Data.List(elemIndices,isInfixOf,stripPrefix)
 import Data.Maybe(fromJust, fromMaybe)
 
 import qualified Data.ByteString.Lazy.Char8 as B
@@ -116,6 +121,16 @@ class Serializable a  where
   setPersist  :: a -> Maybe Persist              -- ^ `defaultPersist` if Nothing
   setPersist =  const Nothing
 
+-- | The keys of the DBRefs that appear in the serialized form of an object (@DB# "key"@, or @DBRef "key"@ in the old
+-- format): the objects that it refers to. It is the 'referencedKeys' of the objects with default persistence.
+serializedRefs :: Serializable a => a -> [String]
+serializedRefs = refKeys . B.unpack . serialize
+  where
+  refKeys [] = []
+  refKeys s@(_:rest) = case [r | p <- ["DB# ", "DBRef "], Just r <- [stripPrefix p s]] of
+      (r:_) | [(k, _)] <- reads r -> k : refKeys rest
+      _ -> refKeys rest
+
 -- |  Used by IndexQuery for index persistence(see "Data.TCache.IndexQuery".
 class PersistIndex a where
    persistIndex :: a -> Maybe Persist
@@ -184,11 +199,27 @@ defaultReadByKey k= iox   -- !> "defaultReadByKey"
          else defaultReadByKey  k
 
 
+#if !defined(mingw32_HOST_OS)
+foreign import ccall unsafe "fsync" c_fsync :: CInt -> IO CInt
+#endif
+
+-- | the data is on the disk, not only in the buffers of the OS (a power cut after the rename would leave an empty file)
+syncToDisk :: Handle -> IO ()
+#if !defined(mingw32_HOST_OS)
+syncToDisk h = handleToFd h >>= \fd -> c_fsync (fdFD fd) >> return ()
+#else
+syncToDisk _ = return ()
+#endif
+
 defaultWrite :: String-> B.ByteString -> IO()
 defaultWrite = safeWrite
 
 safeWrite :: FilePath -> B.ByteString -> IO ()
-safeWrite filename str= handle  handler  $ B.writeFile filename str   -- !> ("write "++filename)
+safeWrite filename str= handle  handler  $ do
+       -- write aside and rename: a crash leaves either the old or the new file complete, never a truncated one
+       let tmp = filename ++ ".tmp"
+       withBinaryFile tmp WriteMode $ \h -> B.hPut h str >> hFlush h >> syncToDisk h
+       renameFile tmp filename
      where
      handler e-- (e :: IOError)
        | isDoesNotExistError e=do

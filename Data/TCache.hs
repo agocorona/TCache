@@ -297,10 +297,12 @@ where
 
 
 import qualified Data.Set as Set
+import qualified Data.Map as Map
+import Data.Foldable(toList)
 
 import GHC.Conc
 import GHC.MVar(MVar)
-import Control.Monad(when, void)
+import Control.Monad(when, void, forM_)
 import qualified Data.HashTable.IO as H(BasicHashTable, new, insert, lookup, toList)
 import Data.IORef(IORef, newIORef, readIORef, writeIORef, modifyIORef)
 import System.IO.Unsafe(unsafePerformIO)
@@ -642,9 +644,12 @@ delDBRef dbref@(DBRef _ tv)= do
 syncDBRef :: (IResource a, Typeable a) => DBRef a -> IO ()
 syncDBRef root = do
     visited <- newIORef Set.empty
-    criticalSection saving $ go visited (keyObjDBRef root)
+    found <- newIORef []
+    criticalSection saving $ do
+      go visited found (keyObjDBRef root)
+      readIORef found >>= writeOrdered . reverse
   where
-    go visited key1 = do
+    go visited found key1 = do
         seen <- readIORef visited
         if Set.member key1 seen then return () else do
             modifyIORef visited (Set.insert key1)
@@ -660,8 +665,8 @@ syncDBRef root = do
                             r <- readTVarIO tv
                             case r of
                                 Exist (Elem x _ _) -> do
-                                    writeResource x
-                                    mapM_ (go visited) (referencedKeys x)
+                                    modifyIORef found (Filtered x :)
+                                    mapM_ (go visited found) (referencedKeys x)
                                 _ -> return ()
 
 -- | Handles Nothing cases in a simpler way than runMaybeT.
@@ -953,7 +958,6 @@ syncCache  = criticalSection saving $ do
       save tosave
       writeIORef refcache (cache, t2)
 
-
 data SyncMode= Synchronous   -- ^ sync state to permanent storage when `atomicallySync` is invoked
              | Asynchronous
                   {frequency  :: Int                     -- ^ number of seconds between saves when asynchronous
@@ -1071,8 +1075,27 @@ save :: Foldable t => t Filtered -> IO ()
 save  tosave = do
      (pre, post) <-  readIORef refConditions
      pre    -- !> (concatMap (\(Filtered x) -> keyResource x)tosave)
-     mapM_ (\(Filtered x) -> writeResource x) tosave
+     writeOrdered (toList tosave)
      post
+
+-- | Writes the objects with the objects that they refer to ('referencedKeys') before them: a process that dies in the middle
+-- leaves in permanent storage no object that refers to another that is not there (the ones written so far, that nothing
+-- refers to, are harmless). Only the references to objects of the list count: the others were written before. What each
+-- object does when it is written is its own business (the instance of 'writeResource'). If the references make a cycle, there
+-- is no order for it: its objects are written one after the other.
+writeOrdered :: [Filtered] -> IO ()
+writeOrdered tosave = do
+    visited <- newIORef Set.empty
+    let go key1 = do
+          seen <- readIORef visited
+          when (not (Set.member key1 seen)) $ do
+              modifyIORef visited (Set.insert key1)
+              forM_ (Map.lookup key1 byKey) $ \(Filtered x) -> do
+                  mapM_ go (referencedKeys x)
+                  writeResource x
+    mapM_ (\(Filtered x) -> go (keyResource x)) tosave
+  where
+  byKey = Map.fromList [(keyResource x, f) | f@(Filtered x) <- tosave]
 
 
 data Filtered= forall a.(IResource a)=> Filtered a

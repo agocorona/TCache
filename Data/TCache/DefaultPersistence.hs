@@ -27,6 +27,7 @@ instance  (Typeable a,  Indexable a, Serializable a) => IResource a where
   writeResource = defWriteResource
   readResourceByKey = defReadResourceByKey
   delResource = defDelResource
+  referencedKeys = serializedRefs
 
 -- | By default the  index of a `Serializable` data persist with the data.
 instance Serializable a => PersistIndex a where
